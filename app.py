@@ -1,179 +1,716 @@
-import streamlit as st
+
+from pathlib import Path
+import string
+
+import joblib
+import nltk
 import numpy as np
 import pandas as pd
-import string
-import nltk
+import streamlit as st
+
 from nltk.corpus import stopwords
-from nltk.tokenize import word_tokenize
-from nltk.stem.porter import PorterStemmer
+from nltk.stem import PorterStemmer
+
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.model_selection import train_test_split
 from sklearn.linear_model import LogisticRegression
-from sklearn.tree import DecisionTreeRegressor
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.metrics import accuracy_score, mean_absolute_error
 
-# Download necessary NLTK data
-nltk.download('punkt')
-nltk.download('stopwords')
 
-# Define stopwords
-sw = nltk.corpus.stopwords.words("english")
+# ==================================================
+# 1. PAGE CONFIGURATION
+# ==================================================
 
-# Streamlit Sidebar
-rad = st.sidebar.radio("Navigation", ["Home", "Spam or Ham Detection", "Sentiment Analysis", "Stress Detection", "Hate and Offensive Content Detection", "Sarcasm Detection"])
+st.set_page_config(
+    page_title="Complete Text Analysis",
+    page_icon="🧠",
+    layout="wide"
+)
 
-# Function to clean and transform the user input
+BASE_DIR = Path(__file__).resolve().parent
+
+DATASETS = {
+    "spam": "Spam Detection.csv",
+    "sentiment": "Sentiment Analysis.csv",
+    "stress": "Stress Detection.csv",
+    "hate": "Hate Content Detection.csv",
+    "sarcasm": "Sarcasm Detection.csv"
+}
+
+
+# ==================================================
+# 2. NLTK RESOURCE MANAGEMENT
+# ==================================================
+
+@st.cache_resource
+def initialize_nltk():
+
+    nltk_path = BASE_DIR / "nltk_data"
+    nltk_path.mkdir(exist_ok=True)
+
+    nltk.data.path.insert(0, str(nltk_path))
+
+    for resource, package in [
+        ("tokenizers/punkt", "punkt"),
+        ("tokenizers/punkt_tab", "punkt_tab"),
+        ("corpora/stopwords", "stopwords")
+    ]:
+
+        try:
+            nltk.data.find(resource)
+
+        except LookupError:
+
+            if not nltk.download(
+                package,
+                download_dir=str(nltk_path),
+                quiet=True
+            ):
+                raise RuntimeError(
+                    f"Could not download {package}"
+                )
+
+    return set(stopwords.words("english"))
+
+
+STOP_WORDS = initialize_nltk()
+STEMMER = PorterStemmer()
+
+
+# ==================================================
+# 3. TEXT PREPROCESSING
+# ==================================================
+
 def transform_text(text):
-    text = text.lower()
-    text = nltk.word_tokenize(text)
-    text = [i for i in text if i.isalnum()]
-    text = [i for i in text if i not in stopwords.words('english') and i not in string.punctuation]
-    ps = PorterStemmer()
-    text = [ps.stem(i) for i in text]
-    return " ".join(text)
 
-# Load and preprocess data
-def load_and_preprocess_data(filename, encoding='ISO-8859-1'):
+    if pd.isna(text):
+        return ""
+
+    text = str(text).lower()
+
+    tokens = nltk.word_tokenize(text)
+
+    cleaned = []
+
+    for word in tokens:
+
+        if (
+            word.isalnum()
+            and word not in STOP_WORDS
+            and word not in string.punctuation
+        ):
+
+            cleaned.append(STEMMER.stem(word))
+
+    return " ".join(cleaned)
+
+
+# ==================================================
+# 4. DATASET LOADING
+# ==================================================
+
+def read_dataset(filename):
+
+    file_path = BASE_DIR / filename
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {filename}"
+        )
+
+    df = pd.read_csv(
+        file_path,
+        encoding="ISO-8859-1"
+    )
+
+    if df.empty:
+        raise ValueError(
+            f"{filename} contains no records."
+        )
+
+    return df
+
+
+def get_dataset_columns(task, df):
+
+    if task == "spam":
+
+        if df.shape[1] < 2:
+            raise ValueError("Spam dataset needs two columns.")
+
+        return df.iloc[:, 1], df.iloc[:, 0]
+
+    elif task == "sentiment":
+
+        if df.shape[1] < 2:
+            raise ValueError("Sentiment dataset needs two columns.")
+
+        return df.iloc[:, 0], df.iloc[:, 1]
+
+    elif task == "stress":
+
+        if df.shape[1] < 2:
+            raise ValueError("Stress dataset needs text and target columns.")
+
+        return df.iloc[:, 0], df.iloc[:, -1]
+
+    elif task == "hate":
+
+        if df.shape[1] < 4:
+            raise ValueError("Hate dataset needs at least four columns.")
+
+        return df.iloc[:, -1], df.iloc[:, 2]
+
+    elif task == "sarcasm":
+
+        if df.shape[1] < 2:
+            raise ValueError("Sarcasm dataset needs two columns.")
+
+        return df.iloc[:, 0], df.iloc[:, 1]
+
+
+# ==================================================
+# 5. MODEL TRAINING
+# ==================================================
+
+@st.cache_resource
+def train_model(task, filename):
+
+    df = read_dataset(filename)
+
+    texts, labels = get_dataset_columns(task, df)
+
+    dataset = pd.DataFrame({
+        "text": texts,
+        "label": labels
+    })
+
+    dataset = dataset.dropna()
+
+    dataset["text"] = dataset["text"].astype(str)
+
+    dataset = dataset[
+        dataset["text"].str.strip() != ""
+    ]
+
+    dataset["processed_text"] = dataset["text"].apply(
+        transform_text
+    )
+
+    dataset = dataset[
+        dataset["processed_text"].str.strip() != ""
+    ]
+
+    if len(dataset) < 10:
+        raise ValueError(
+            "Not enough valid records to train this model."
+        )
+
+    X = dataset["processed_text"]
+    y = dataset["label"]
+
+    if task == "stress":
+
+        y = pd.to_numeric(y, errors="coerce")
+
+        valid = y.notna()
+
+        X = X[valid]
+        y = y[valid]
+
+        if len(X) < 10:
+            raise ValueError(
+                "Not enough numeric stress labels."
+            )
+
+    else:
+
+        if y.nunique() < 2:
+            raise ValueError(
+                "Classification requires at least two classes."
+            )
+
+        counts = y.value_counts()
+
+        stratify = (
+            y if counts.min() >= 2 else None
+        )
+
+    # Split before fitting the vectorizer to prevent data leakage.
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.20,
+        random_state=42,
+        **(
+            {"stratify": stratify}
+            if task != "stress"
+            else {}
+        )
+    )
+
+    vectorizer = TfidfVectorizer(
+        max_features=10000,
+        ngram_range=(1, 2),
+        sublinear_tf=True
+    )
+
+    X_train_vector = vectorizer.fit_transform(X_train)
+
+    X_test_vector = vectorizer.transform(X_test)
+
+    if task == "stress":
+
+        model = DecisionTreeRegressor(
+            max_depth=20,
+            min_samples_leaf=2,
+            random_state=42
+        )
+
+        model.fit(X_train_vector, y_train)
+
+        predictions = model.predict(X_test_vector)
+
+        metric = mean_absolute_error(
+            y_test,
+            predictions
+        )
+
+        metric_name = "Mean Absolute Error"
+
+    else:
+
+        if task == "hate":
+
+            model = RandomForestClassifier(
+                n_estimators=200,
+                max_depth=30,
+                min_samples_leaf=2,
+                random_state=42,
+                n_jobs=-1
+            )
+
+        else:
+
+            model = LogisticRegression(
+                max_iter=1000,
+                class_weight="balanced"
+            )
+
+        model.fit(X_train_vector, y_train)
+
+        predictions = model.predict(X_test_vector)
+
+        metric = accuracy_score(
+            y_test,
+            predictions
+        )
+
+        metric_name = "Test Accuracy"
+
+    return {
+        "model": model,
+        "vectorizer": vectorizer,
+        "metric": metric,
+        "metric_name": metric_name,
+        "samples": len(dataset),
+        "classes": list(model.classes_)
+        if task != "stress"
+        else None
+    }
+
+
+# ==================================================
+# 6. PREDICTION FUNCTION
+# ==================================================
+
+def predict_text(text, trained_data):
+
+    processed = transform_text(text)
+
+    if not processed.strip():
+        raise ValueError(
+            "The message contains no usable words."
+        )
+
+    vector = trained_data["vectorizer"].transform(
+        [processed]
+    )
+
+    model = trained_data["model"]
+
+    prediction = model.predict(vector)[0]
+
+    confidence = None
+
+    if hasattr(model, "predict_proba"):
+
+        probabilities = model.predict_proba(vector)[0]
+
+        confidence = float(
+            np.max(probabilities) * 100
+        )
+
+    return prediction, confidence
+
+
+# ==================================================
+# 7. SESSION STATE
+# ==================================================
+
+if "history" not in st.session_state:
+    st.session_state.history = []
+
+
+# ==================================================
+# 8. SIDEBAR NAVIGATION
+# ==================================================
+
+st.sidebar.title("🧠 Text Analysis")
+
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "Home",
+        "Spam or Ham Detection",
+        "Sentiment Analysis",
+        "Stress Detection",
+        "Hate and Offensive Content Detection",
+        "Sarcasm Detection",
+        "Prediction History"
+    ]
+)
+
+st.sidebar.divider()
+
+st.sidebar.caption(
+    "Machine Learning Based Text Analysis"
+)
+
+
+# ==================================================
+# 9. HOME PAGE
+# ==================================================
+
+if page == "Home":
+
+    st.title("🧠 Complete Text Analysis App")
+
+    st.write(
+        "Analyze messages using machine learning "
+        "and natural language processing."
+    )
+
+    st.info(
+        "Choose an analysis feature from the sidebar "
+        "to get started."
+    )
+
+    st.subheader("Available Features")
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric("Spam Detection", "Available")
+
+        st.caption("Identify spam and legitimate messages.")
+
+    with col2:
+        st.metric("Sentiment Analysis", "Available")
+
+        st.caption("Identify positive and negative sentiment.")
+
+    with col3:
+        st.metric("Stress Detection", "Available")
+
+        st.caption("Analyze text for stress-related patterns.")
+
+    col4, col5 = st.columns(2)
+
+    with col4:
+        st.metric("Hate Detection", "Available")
+
+        st.caption("Classify hate and offensive language.")
+
+    with col5:
+        st.metric("Sarcasm Detection", "Available")
+
+        st.caption("Identify potentially sarcastic messages.")
+
+    st.divider()
+
+    st.subheader("Technology Stack")
+
+    st.write(
+        "Python | Streamlit | NLTK | Scikit-learn | "
+        "Pandas | NumPy | TF-IDF"
+    )
+
+
+# ==================================================
+# 10. ANALYSIS PAGE
+# ==================================================
+
+PAGES = {
+    "Spam or Ham Detection": (
+        "spam",
+        "Spam or Ham Detection",
+        "Spam Detection.csv"
+    ),
+
+    "Sentiment Analysis": (
+        "sentiment",
+        "Sentiment Analysis",
+        "Sentiment Analysis.csv"
+    ),
+
+    "Stress Detection": (
+        "stress",
+        "Stress Detection",
+        "Stress Detection.csv"
+    ),
+
+    "Hate and Offensive Content Detection": (
+        "hate",
+        "Hate and Offensive Content Detection",
+        "Hate Content Detection.csv"
+    ),
+
+    "Sarcasm Detection": (
+        "sarcasm",
+        "Sarcasm Detection",
+        "Sarcasm Detection.csv"
+    )
+}
+
+
+if page in PAGES:
+
+    task, title, filename = PAGES[page]
+
+    st.title(f"🔍 {title}")
+
+    st.write(
+        "Enter your text below to analyze it "
+        "using the trained machine-learning model."
+    )
+
     try:
-        df = pd.read_csv(filename, encoding=encoding)
-        return df
-    except Exception as e:
-        st.error(f"An error occurred while reading {filename}: {e}")
-        return pd.DataFrame()
 
-# Spam Detection
-df1 = load_and_preprocess_data("Spam Detection.csv")
-df1.columns = ["Label", "Text"]
-tfidf1 = TfidfVectorizer(stop_words=sw, max_features=20)
-x1 = tfidf1.fit_transform(df1["Text"]).toarray()
-y1 = df1["Label"]
-x_train1, x_test1, y_train1, y_test1 = train_test_split(x1, y1, test_size=0.1, random_state=0)
-model1 = LogisticRegression()
-model1.fit(x_train1, y_train1)
+        with st.spinner("Loading and preparing the model..."):
 
-# Sentiment Analysis
-df2 = load_and_preprocess_data("Sentiment Analysis.csv")
-df2.columns = ["Text", "Label"]
-tfidf2 = TfidfVectorizer(stop_words=sw, max_features=20)
-x2 = tfidf2.fit_transform(df2["Text"]).toarray()
-y2 = df2["Label"]
-x_train2, x_test2, y_train2, y_test2 = train_test_split(x2, y2, test_size=0.1, random_state=0)
-model2 = LogisticRegression()
-model2.fit(x_train2, y_train2)
+            trained_data = train_model(task, filename)
 
-# Stress Detection
-df3 = load_and_preprocess_data("Stress Detection.csv")
-df3 = df3.drop(["subreddit", "post_id", "sentence_range", "syntax_fk_grade"], axis=1)
-df3.columns = ["Text", "Sentiment", "Stress Level"]
-tfidf3 = TfidfVectorizer(stop_words=sw, max_features=20)
-x3 = tfidf3.fit_transform(df3["Text"]).toarray()
-y3 = df3["Stress Level"].to_numpy()
-x_train3, x_test3, y_train3, y_test3 = train_test_split(x3, y3, test_size=0.1, random_state=0)
-model3 = DecisionTreeRegressor(max_leaf_nodes=2000)
-model3.fit(x_train3, y_train3)
+        st.success("Model is ready!")
 
-# Hate and Offensive Content Detection
-df4 = load_and_preprocess_data("Hate Content Detection.csv")
-df4 = df4.drop(["Unnamed: 0", "count", "neither"], axis=1)
-df4.columns = ["Hate Level", "Offensive Level", "Class Level", "Text"]
-tfidf4 = TfidfVectorizer(stop_words=sw, max_features=20)
-x4 = tfidf4.fit_transform(df4["Text"]).toarray()
-y4 = df4["Class Level"]
-x_train4, x_test4, y_train4, y_test4 = train_test_split(x4, y4, test_size=0.1, random_state=0)
-model4 = RandomForestClassifier()
-model4.fit(x_train4, y_train4)
+        col1, col2 = st.columns(2)
 
-# Sarcasm Detection
-df5 = load_and_preprocess_data("Sarcasm Detection.csv")
-df5.columns = ["Text", "Label"]
-tfidf5 = TfidfVectorizer(stop_words=sw, max_features=20)
-x5 = tfidf5.fit_transform(df5["Text"]).toarray()
-y5 = df5["Label"]
-x_train5, x_test5, y_train5, y_test5 = train_test_split(x5, y5, test_size=0.1, random_state=0)
-model5 = LogisticRegression()
-model5.fit(x_train5, y_train5)
+        with col1:
+            st.metric(
+                "Training Dataset Records",
+                trained_data["samples"]
+            )
 
-# Home Page
-if rad == "Home":
-    st.title("Complete Text Analysis App")
-    st.image("Complete Text Analysis Home Page.jpg")
-    st.text(" ")
-    st.text("The Following Text Analysis Options Are Available->")
-    st.text(" ")
-    st.text("1. Spam or Ham Detection")
-    st.text("2. Sentiment Analysis")
-    st.text("3. Stress Detection")
-    st.text("4. Hate and Offensive Content Detection")
-    st.text("5. Sarcasm Detection")
+        with col2:
 
-# Spam or Ham Detection Page
-if rad == "Spam or Ham Detection":
-    st.header("Detect Whether A Text Is Spam Or Ham")
-    sent1 = st.text_area("Enter The Text")
-    if sent1:
-        transformed_sent1 = transform_text(sent1)
-        vector_sent1 = tfidf1.transform([transformed_sent1])
-        if st.button("Predict"):
-            prediction1 = model1.predict(vector_sent1)[0]
-            if prediction1 == "spam":
-                st.warning("Spam Text!!")
-            elif prediction1 == "ham":
-                st.success("Ham Text!!")
+            metric = trained_data["metric"]
 
-# Sentiment Analysis Page
-if rad == "Sentiment Analysis":
-    st.header("Detect The Sentiment Of The Text")
-    sent2 = st.text_area("Enter The Text")
-    if sent2:
-        transformed_sent2 = transform_text(sent2)
-        vector_sent2 = tfidf2.transform([transformed_sent2])
-        if st.button("Predict"):
-            prediction2 = model2.predict(vector_sent2)[0]
-            if prediction2 == 0:
-                st.warning("Negative Text!!")
-            elif prediction2 == 1:
-                st.success("Positive Text!!")
-
-# Stress Detection Page
-if rad == "Stress Detection":
-    st.header("Detect The Amount Of Stress In The Text")
-    sent3 = st.text_area("Enter The Text")
-    if sent3:
-        transformed_sent3 = transform_text(sent3)
-        vector_sent3 = tfidf3.transform([transformed_sent3])
-        if st.button("Predict"):
-            prediction3 = model3.predict(vector_sent3)[0]
-            if prediction3 >= 0:
-                st.warning("Stressful Text!!")
+            if task == "stress":
+                display_metric = f"{metric:.4f}"
             else:
-                st.success("Not A Stressful Text!!")
+                display_metric = f"{metric * 100:.2f}%"
 
-# Hate and Offensive Content Detection Page
-if rad == "Hate and Offensive Content Detection":
-    st.header("Detect The Level Of Hate & Offensive Content In The Text")
-    sent4 = st.text_area("Enter The Text")
-    if sent4:
-        transformed_sent4 = transform_text(sent4)
-        vector_sent4 = tfidf4.transform([transformed_sent4])
-        if st.button("Predict"):
-            prediction4 = model4.predict(vector_sent4)[0]
-            if prediction4 == 0:
-                st.exception("Highly Offensive Text!!")
-            elif prediction4 == 1:
-                st.warning("Offensive Text!!")
-            elif prediction4 == 2:
-                st.success("Non-Offensive Text!!")
+            st.metric(
+                trained_data["metric_name"],
+                display_metric
+            )
 
-# Sarcasm Detection Page
-if rad == "Sarcasm Detection":
-    st.header("Detect Whether The Text Is Sarcastic Or Not")
-    sent5 = st.text_area("Enter The Text")
-    if sent5:
-        transformed_sent5 = transform_text(sent5)
-        vector_sent5 = tfidf5.transform([transformed_sent5])
-        if st.button("Predict"):
-            prediction5 = model5.predict(vector_sent5)[0]
-            if prediction5 == 1:
-                st.exception("Sarcastic Text!!")
-            elif prediction5 == 0:
-                st.success("Non-Sarcastic Text!!")
+        st.divider()
+
+        with st.form(f"form_{task}"):
+
+            user_text = st.text_area(
+                "Enter your message:",
+                placeholder="Type or paste your text here...",
+                height=160
+            )
+
+            submitted = st.form_submit_button(
+                "Analyze Text",
+                use_container_width=True
+            )
+
+        if submitted:
+
+            if not user_text.strip():
+
+                st.warning(
+                    "Please enter some text before analyzing."
+                )
+
+            else:
+
+                with st.spinner("Analyzing your text..."):
+
+                    prediction, confidence = predict_text(
+                        user_text,
+                        trained_data
+                    )
+
+                result = str(prediction).strip().lower()
+
+                st.subheader("Analysis Result")
+
+                if task == "spam":
+
+                    if result == "spam" or result == "1":
+                        st.error("🚨 Spam Message Detected")
+
+                    else:
+                        st.success("✅ Ham / Legitimate Message")
+
+                elif task == "sentiment":
+
+                    if result in ("0", "negative"):
+                        st.warning("Negative Sentiment")
+
+                    elif result in ("1", "positive"):
+                        st.success("Positive Sentiment")
+
+                    else:
+                        st.info(f"Predicted class: {prediction}")
+
+                elif task == "stress":
+
+                    st.metric(
+                        "Predicted Stress Score",
+                        f"{float(prediction):.3f}"
+                    )
+
+                    st.info(
+                        "This is a model score, not a clinical "
+                        "assessment. Its interpretation depends "
+                        "on the original dataset's label scale."
+                    )
+
+                elif task == "hate":
+
+                    labels = {
+                        "0": "Highly Offensive",
+                        "1": "Offensive",
+                        "2": "Non-Offensive"
+                    }
+
+                    label = labels.get(
+                        result,
+                        f"Predicted class: {prediction}"
+                    )
+
+                    if result == "0":
+                        st.error(f"⚠️ {label}")
+
+                    elif result == "1":
+                        st.warning(f"⚠️ {label}")
+
+                    else:
+                        st.success(f"✅ {label}")
+
+                elif task == "sarcasm":
+
+                    if result in ("1", "true"):
+                        st.warning("Sarcastic Text Detected")
+
+                    elif result in ("0", "false"):
+                        st.success("Non-Sarcastic Text")
+
+                    else:
+                        st.info(f"Predicted class: {prediction}")
+
+                if confidence is not None:
+
+                    st.write("Prediction Confidence")
+
+                    st.progress(
+                        min(1.0, max(0.0, confidence / 100))
+                    )
+
+                    st.write(f"{confidence:.2f}%")
+
+                st.session_state.history.insert(
+                    0,
+                    {
+                        "Analysis": title,
+                        "Text": user_text,
+                        "Prediction": str(prediction),
+                        "Confidence": (
+                            f"{confidence:.2f}%"
+                            if confidence is not None
+                            else "Not available"
+                        )
+                    }
+                )
+
+    except Exception as error:
+
+        st.error(f"Unable to run this analysis: {error}")
+
+        st.info(
+            "Check the dataset filename, column order, "
+            "data format and dependencies."
+        )
+
+
+# ==================================================
+# 11. PREDICTION HISTORY
+# ==================================================
+
+if page == "Prediction History":
+
+    st.title("📊 Prediction History")
+
+    if st.session_state.history:
+
+        history_df = pd.DataFrame(
+            st.session_state.history
+        )
+
+        st.dataframe(
+            history_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.download_button(
+            "Download History as CSV",
+            history_df.to_csv(index=False).encode("utf-8"),
+            file_name="prediction_history.csv",
+            mime="text/csv"
+        )
+
+        if st.button("Clear History"):
+
+            st.session_state.history = []
+
+            st.rerun()
+
+    else:
+
+        st.info(
+            "No predictions available yet. "
+            "Start analyzing text to build your history."
+        )
+
+
+# ==================================================
+# 12. FOOTER
+# ==================================================
+
+st.divider()
+
+st.caption(
+    "Complete Text Analysis App | Python | Streamlit | "
+    "Natural Language Processing | Machine Learning"
+)
